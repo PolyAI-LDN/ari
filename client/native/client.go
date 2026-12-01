@@ -144,8 +144,9 @@ func New(opts *Options) *Client {
 	}
 
 	return &Client{
-		appName: opts.Application,
-		Options: opts,
+		appName:    opts.Application,
+		Options:    opts,
+		httpClient: http.Client{Transport: newTransport()},
 	}
 }
 
@@ -190,6 +191,8 @@ func (c *Client) Close() {
 	if c.cancel != nil {
 		c.cancel()
 	}
+
+	c.httpClient.CloseIdleConnections()
 
 	c.connected = false
 }

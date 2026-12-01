@@ -2,6 +2,7 @@ package native
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -11,8 +12,18 @@ import (
 )
 
 // MaxIdleConnections is the maximum number of idle web client
-// connections to maintain.
+// connections to maintain. It is read when a Client is created.
 var MaxIdleConnections = 20
+
+// IdleConnTimeout is how long an idle connection is kept; below Asterisk's
+// default http.conf session_keep_alive (15s) so we never reuse one it is closing.
+var IdleConnTimeout = 10 * time.Second
+
+// Limits on draining an unread response body, the same as Go 1.27's own.
+const (
+	maxDrainBytes = 256 << 10
+	maxDrainTime  = 50 * time.Millisecond
+)
 
 // RequestTimeout describes the maximum amount of time to wait
 // for a response to any request.
@@ -99,7 +110,7 @@ func (c *Client) del(url string, resp interface{}, req string) error {
 	return c.makeRequest("DELETE", url, resp, nil)
 }
 
-func (c *Client) makeGenericRequest(method, url string, req interface{}, contentType string) (*http.Response, error) {
+func (c *Client) makeGenericRequest(ctx context.Context, method, url string, req interface{}, contentType string) (*http.Response, error) {
 	var (
 		reqBody io.Reader
 		err     error
@@ -113,7 +124,7 @@ func (c *Client) makeGenericRequest(method, url string, req interface{}, content
 
 	var r *http.Request
 
-	if r, err = http.NewRequest(method, url, reqBody); err != nil {
+	if r, err = http.NewRequestWithContext(ctx, method, url, reqBody); err != nil {
 		return nil, eris.Wrap(err, "failed to create request")
 	}
 
@@ -127,12 +138,15 @@ func (c *Client) makeGenericRequest(method, url string, req interface{}, content
 }
 
 func (c *Client) makeRequest(method, url string, resp interface{}, req interface{}) (err error) {
-	ret, err := c.makeGenericRequest(method, url, req, "application/json")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ret, err := c.makeGenericRequest(ctx, method, url, req, "application/json")
 	if err != nil {
 		return eris.Wrap(err, "failed to make request")
 	}
 
-	defer ret.Body.Close() //nolint:errcheck
+	defer drainBody(ret.Body, cancel)
 
 	if resp != nil {
 		err = json.NewDecoder(ret.Body).Decode(resp)
@@ -142,6 +156,27 @@ func (c *Client) makeRequest(method, url string, resp interface{}, req interface
 	}
 
 	return maybeRequestError(ret)
+}
+
+// drainBody reads what is left of body and closes it, so the connection returns
+// to the pool. cancel stops a drain that takes too long.
+func drainBody(body io.ReadCloser, cancel context.CancelFunc) {
+	timer := time.AfterFunc(maxDrainTime, cancel)
+	defer timer.Stop()
+
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, maxDrainBytes))
+	_ = body.Close()
+}
+
+// newTransport returns a transport that keeps up to MaxIdleConnections idle
+// connections to Asterisk; http.DefaultTransport keeps only 2 per host.
+func newTransport() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.MaxIdleConns = MaxIdleConnections
+	t.MaxIdleConnsPerHost = MaxIdleConnections
+	t.IdleConnTimeout = IdleConnTimeout
+
+	return t
 }
 
 func structToRequestBody(req interface{}) (io.Reader, error) {
