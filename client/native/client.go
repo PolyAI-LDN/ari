@@ -192,6 +192,8 @@ func (c *Client) Close() {
 		c.cancel()
 	}
 
+	c.httpClient.CloseIdleConnections()
+
 	c.connected = false
 }
 

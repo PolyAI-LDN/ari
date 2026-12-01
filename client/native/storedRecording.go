@@ -1,6 +1,7 @@
 package native
 
 import (
+	"context"
 	"errors"
 	"io"
 
@@ -94,6 +95,7 @@ func (sr *StoredRecording) Delete(key *ari.Key) error {
 
 func (sr *StoredRecording) File(key *ari.Key) ([]byte, error) {
 	ret, err := sr.client.makeGenericRequest(
+		context.Background(),
 		"GET",
 		sr.client.Options.URL+"/recordings/stored/"+key.ID+"/file",
 		nil,

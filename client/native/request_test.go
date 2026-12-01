@@ -1,12 +1,14 @@
 package native
 
 import (
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -56,7 +58,8 @@ func TestRequestsReuseConnections(t *testing.T) {
 		wg.Wait()
 	}
 
-	assert.LessOrEqual(t, int(newConns.Load()), parallel)
+	// A dial can race an idle connection, so allow some slack; without the pool this is ~160.
+	assert.LessOrEqual(t, int(newConns.Load()), 2*parallel)
 }
 
 func TestUndecodedResponsesReuseConnections(t *testing.T) {
@@ -81,3 +84,49 @@ func TestUndecodedResponsesReuseConnections(t *testing.T) {
 
 	assert.Equal(t, 1, int(newConns.Load()))
 }
+
+func TestStalledBodyDoesNotBlockRequest(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte("partial"))
+		w.(http.Flusher).Flush()
+		<-release
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	c := New(&Options{Application: "test", URL: srv.URL})
+
+	done := make(chan error, 1)
+	go func() { done <- c.del("/channels/x", nil, "") }()
+
+	select {
+	case err := <-done:
+		assert.EqualError(t, err, "Non-2XX response: 404 Not Found")
+	case <-time.After(2 * time.Second):
+		assert.Fail(t, "request blocked on a stalled response body")
+	}
+}
+
+func TestLargeUndecodedBodyIsNotFullyDrained(t *testing.T) {
+	const size = 4 * maxDrainBytes
+	var read int64
+
+	drainBody(io.NopCloser(io.TeeReader(
+		io.LimitReader(zeroReader{}, size), writerFunc(func(p []byte) (int, error) {
+			read += int64(len(p))
+			return len(p), nil
+		}))), func() {})
+
+	assert.Equal(t, int64(maxDrainBytes), read)
+}
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) { return len(p), nil }
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
