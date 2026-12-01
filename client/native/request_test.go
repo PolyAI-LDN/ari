@@ -58,3 +58,26 @@ func TestRequestsReuseConnections(t *testing.T) {
 
 	assert.LessOrEqual(t, int(newConns.Load()), parallel)
 }
+
+func TestUndecodedResponsesReuseConnections(t *testing.T) {
+	var newConns atomic.Int32
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"id":"x"}` + "\n"))
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	c := New(&Options{Application: "test", URL: srv.URL})
+
+	for i := 0; i < 10; i++ {
+		assert.NoError(t, c.del("/channels/x", nil, ""))
+	}
+
+	assert.Equal(t, 1, int(newConns.Load()))
+}

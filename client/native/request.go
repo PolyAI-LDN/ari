@@ -136,7 +136,11 @@ func (c *Client) makeRequest(method, url string, resp interface{}, req interface
 		return eris.Wrap(err, "failed to make request")
 	}
 
-	defer ret.Body.Close() //nolint:errcheck
+	defer func() {
+		// A connection only returns to the pool once its body is read to EOF.
+		_, _ = io.Copy(io.Discard, ret.Body)
+		_ = ret.Body.Close()
+	}()
 
 	if resp != nil {
 		err = json.NewDecoder(ret.Body).Decode(resp)
